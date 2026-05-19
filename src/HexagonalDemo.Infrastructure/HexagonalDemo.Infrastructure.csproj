@@ -9,7 +9,7 @@
          in the DependencyInjection.cs composition helper.
          The API project's Microsoft.AspNetCore.App framework reference already
          includes this, but classlib projects need it explicitly. -->
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.0" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.8" />
   </ItemGroup>
 
   <PropertyGroup>

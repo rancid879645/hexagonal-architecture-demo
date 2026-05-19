@@ -52,7 +52,7 @@
 //  (e.g., creating entities), that signals a design smell.
 // ============================================================
 
-using HexagonalDemo.Application.Orders.Services;
+using HexagonalDemo.Application;
 using HexagonalDemo.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -72,10 +72,12 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddInfrastructure();
 
 // ── Application services (use cases) ─────────────────────────
-// OrderService depends on IOrderRepository (injected above).
-// We register it as Scoped so each HTTP request gets its own instance.
-// (Singleton would also work here since OrderService has no request state.)
-builder.Services.AddScoped<OrderService>();
+// Registers:
+//   • MediatR + all IRequestHandler<,> implementations discovered
+//     by scanning the Application assembly (Command/Query handlers)
+//   • OrderService (use cases not yet migrated to MediatR)
+// See: src/HexagonalDemo.Application/DependencyInjection.cs
+builder.Services.AddApplication();
 
 // ── API / ASP.NET Core infrastructure ────────────────────────
 builder.Services.AddControllers();

@@ -1,5 +1,5 @@
 // ============================================================
-//  LAYER: API (Infrastructure in the broad sense)
+//  LAYER: API (entry point)
 //  FILE:  Controllers/OrdersController.cs
 // ============================================================
 //
@@ -19,50 +19,53 @@
 //    HTTP Request
 //        ↓
 //    [OrdersController]        ← PRIMARY ADAPTER (this file)
-//        ↓  calls
-//    [OrderService]            ← Application layer (use cases)
-//        ↓  calls through port
+//        ↓  sends commands/queries via
+//    [ISender / MediatR]       ← the "post office"
+//        ↓  delivers to
+//    [CreateOrderCommandHandler / GetOrderByIdQueryHandler]
+//        ↓  reads/writes through
 //    [IOrderRepository]        ← Application layer (driven port)
 //        ↑  implemented by
 //    [InMemoryOrderRepository] ← SECONDARY ADAPTER (Infrastructure)
 //
+//  WHAT CHANGED WITH MEDIATR?
+//  ----------------------------
+//  Before MediatR:  controller → called → OrderService.CreateOrderAsync()
+//  After  MediatR:  controller → sends  → CreateOrderCommand
+//                                           ↓ MediatR matches it to →
+//                                         CreateOrderCommandHandler.Handle()
+//
+//  The controller no longer needs to know WHICH class does the work.
+//  It only knows WHAT to ask for.  Adding a new feature means writing
+//  a new Command + Handler — the controller gets a one-liner.
+//
+//  GRADUAL MIGRATION PATTERN
+//  ---------------------------
+//  This controller shows a real-world "step by step" migration:
+//    • GetById and Create  → already migrated to MediatR (ISender)
+//    • GetAll and Confirm  → still use OrderService (not yet migrated)
+//
+//  Both approaches coexist safely.  In a real project you'd migrate
+//  one endpoint at a time and keep the app working throughout.
+//
 //  THE CONTROLLER'S RESPONSIBILITIES
 //  ------------------------------------
 //  1. Parse and validate HTTP input (route params, body, query string)
-//  2. Call the appropriate use case method on the application service
+//  2. Send the Command or Query via MediatR (or call the service directly)
 //  3. Map the result to an HTTP response (200, 201, 404, etc.)
-//  4. Handle exceptions and translate them to appropriate HTTP codes
 //
 //  THE CONTROLLER'S NON-RESPONSIBILITIES
 //  ----------------------------------------
 //  ✗  Business logic — belongs in Domain entities
-//  ✗  Orchestration logic — belongs in Application services
+//  ✗  Orchestration logic — belongs in Application services/handlers
 //  ✗  Database calls — belongs in Infrastructure adapters
-//
-//  WHAT THE CONTROLLER SHOULD KNOW ABOUT
-//  ----------------------------------------
-//  • HTTP concepts (status codes, headers, routes)
-//  • The Application layer's service/port interfaces
-//  • DTOs for input/output (not domain entities!)
-//
-//  NOTE ON RETURNING DOMAIN ENTITIES
-//  ------------------------------------
-//  In this scaffold, the controller returns Order objects directly
-//  for simplicity. In a production application you would map to
-//  DTOs or response models to:
-//    • Avoid exposing private domain fields/behaviour over HTTP
-//    • Allow the HTTP shape to evolve independently of the domain
-//    • Prevent accidental serialization of sensitive internals
-//
-//  DEPENDENCY RULE CHECK
-//  ----------------------
-//  ✓  Imports OrderService from Application layer
-//  ✓  Imports Order from Domain (via Application, or directly — both ok)
-//  ✗  Does NOT import InMemoryOrderRepository or any Infrastructure detail
 // ============================================================
 
+using HexagonalDemo.Application.Orders.Commands;
+using HexagonalDemo.Application.Orders.Queries;
 using HexagonalDemo.Application.Orders.Services;
 using HexagonalDemo.Domain.Orders;
+using MediatR;
 using Microsoft.AspNetCore.Mvc;
 
 namespace HexagonalDemo.API.Controllers;
@@ -82,27 +85,40 @@ namespace HexagonalDemo.API.Controllers;
 public sealed class OrdersController : ControllerBase
 {
     // --------------------------------------------------------
-    //  DEPENDENCY ON THE APPLICATION LAYER
-    //  -------------------------------------
-    //  The controller depends on OrderService (Application layer),
-    //  NOT on IOrderRepository (Infrastructure detail). It never
-    //  touches the database through a back-door.
+    //  ISender — MediatR's "send a message" interface
+    //  ------------------------------------------------
+    //  ISender has one job: take any IRequest<T> message,
+    //  find its handler, run it, and return the result.
     //
-    //  Ideally the controller depends on an IOrderService interface
-    //  (driver port) rather than the concrete OrderService class.
-    //  A TODO marks where that improvement should go.
+    //  Think of it as the post office counter:
+    //    controller  →  hands letter to ISender
+    //    ISender     →  routes it to the right handler
+    //    handler     →  does the work and replies
+    //
+    //  The controller never needs to import or know about the
+    //  handler class.  That's the whole point.
     // --------------------------------------------------------
+    private readonly ISender _sender;
 
-    // TODO: Replace with IOrderService (driver port) once the interface
-    // is extracted from OrderService in the Application layer.
+    // --------------------------------------------------------
+    //  OrderService — still used for endpoints not yet migrated
+    //  ---------------------------------------------------------
+    //  GetAll and Confirm still go through OrderService directly.
+    //  This is intentional — it shows how you can migrate
+    //  incrementally without breaking anything.
+    //
+    //  TODO: Replace with IOrderService (driver port) once the
+    //  interface is extracted from OrderService in Application layer.
+    // --------------------------------------------------------
     private readonly OrderService _orderService;
 
     /// <summary>
-    /// OrderService is injected by the DI container.
-    /// The controller never creates it with "new OrderService(...)".
+    /// Both ISender and OrderService are injected by the DI container.
+    /// The controller never creates them with "new".
     /// </summary>
-    public OrdersController(OrderService orderService)
+    public OrdersController(ISender sender, OrderService orderService)
     {
+        _sender       = sender;
         _orderService = orderService;
     }
 
@@ -110,17 +126,13 @@ public sealed class OrdersController : ControllerBase
     //  ENDPOINTS
     //  ----------
     //  Each endpoint corresponds to exactly one use case.
-    //  The mapping HTTP verb → use case is intentional:
     //    POST   = command (create, change state)
     //    GET    = query (read data)
-    //    PUT    = command (update full resource)
-    //    PATCH  = command (partial update)
-    //    DELETE = command (remove resource)
     // --------------------------------------------------------
 
     /// <summary>
     /// GET /api/orders
-    /// Returns all orders.
+    /// Returns all orders.  (Still uses OrderService — not migrated yet.)
     /// </summary>
     [HttpGet]
     [ProducesResponseType(typeof(IReadOnlyList<Order>), StatusCodes.Status200OK)]
@@ -133,16 +145,21 @@ public sealed class OrdersController : ControllerBase
     /// <summary>
     /// GET /api/orders/{id}
     /// Returns a single order or 404 if not found.
+    ///
+    /// ★ MIGRATED TO MEDIATR ★
+    /// Sends a GetOrderByIdQuery → MediatR routes it to GetOrderByIdQueryHandler.
     /// </summary>
     [HttpGet("{id:guid}")]
     [ProducesResponseType(typeof(Order), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetById(Guid id, CancellationToken cancellationToken)
     {
-        var order = await _orderService.GetOrderAsync(id, cancellationToken);
+        // Build the query (a simple record with the ID we're looking for).
+        // Send it to MediatR — it will deliver it to GetOrderByIdQueryHandler.
+        var order = await _sender.Send(new GetOrderByIdQuery(id), cancellationToken);
 
-        // Null → 404 translation is a controller responsibility.
-        // The application service returns null; HTTP semantics live here.
+        // Null means "not found" — translate to 404.
+        // HTTP semantics live here in the controller, not in the handler.
         if (order is null)
             return NotFound();
 
@@ -152,6 +169,9 @@ public sealed class OrdersController : ControllerBase
     /// <summary>
     /// POST /api/orders
     /// Creates a new order. Returns 201 Created with a Location header.
+    ///
+    /// ★ MIGRATED TO MEDIATR ★
+    /// Sends a CreateOrderCommand → MediatR routes it to CreateOrderCommandHandler.
     ///
     /// Body example:
     ///   { "customerName": "Alice", "totalAmount": 99.99 }
@@ -163,25 +183,26 @@ public sealed class OrdersController : ControllerBase
         [FromBody] CreateOrderRequest request,
         CancellationToken cancellationToken)
     {
-        // Domain constructor will throw ArgumentException for bad input.
-        // In production, wrap this in a try/catch or use a middleware
-        // that translates domain exceptions to ProblemDetails responses.
-        var order = await _orderService.CreateOrderAsync(
-            request.CustomerName,
-            request.TotalAmount,
+        // Build the command from the HTTP request body.
+        // The handler's constructor takes CustomerName and TotalAmount —
+        // exactly what the HTTP body gave us.
+        //
+        // Domain constructor will throw ArgumentException for bad input
+        // (empty name, zero/negative amount).  In production, wrap this
+        // in a middleware that translates domain exceptions to ProblemDetails.
+        var order = await _sender.Send(
+            new CreateOrderCommand(request.CustomerName, request.TotalAmount),
             cancellationToken);
 
-        // 201 Created with a Location header pointing to the new resource.
+        // 201 Created with a Location header pointing to GET /api/orders/{id}.
+        // The Location header tells the caller exactly where to find the new resource.
         return CreatedAtAction(nameof(GetById), new { id = order.Id }, order);
     }
 
     /// <summary>
     /// POST /api/orders/{id}/confirm
     /// Transitions a Pending order to Confirmed.
-    ///
-    /// We use a nested resource action instead of PATCH for two reasons:
-    ///   1. "Confirm" is a business action, not a data patch
-    ///   2. It maps directly to a named use case (ConfirmOrderAsync)
+    /// (Still uses OrderService — not migrated yet.)
     /// </summary>
     [HttpPost("{id:guid}/confirm")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
@@ -198,14 +219,15 @@ public sealed class OrdersController : ControllerBase
 //  -------------
 //  DTOs (Data Transfer Objects) are plain data containers that
 //  represent the shape of the HTTP request/response. They are
-//  deliberately separate from Domain entities because:
+//  deliberately separate from Domain entities and from Commands
+//  because:
 //
 //    • Domain entities carry behaviour — DTOs do not
 //    • HTTP shape may need versioning; domain shape should not
-//    • You can validate DTOs without involving domain logic
+//    • Commands represent intent; DTOs represent wire format
 //
-//  In a real project these would live in their own files/folders.
-//  They are co-located here for simplicity.
+//  The controller maps DTO → Command.  That mapping layer
+//  protects each side from changes in the other.
 // ============================================================
 
 /// <summary>
